@@ -22,6 +22,12 @@
 #	include <icu.h>
 #endif
 
+#ifdef __APPLE__
+// Starkade: Apple's libicucore exports ucsdet_* and unorm2_getNFKCInstance only as private API (App Store
+// ITMS-90338), so detection and normalization go through CoreFoundation; conversion still uses public ucnv_*.
+#   include <CoreFoundation/CoreFoundation.h>
+#endif
+
 #ifdef _WIN32
 #   include <windows.h>
 #else
@@ -134,6 +140,61 @@ std::string ReaderUtil::DetectEncoding(std::string_view string) {
 	return encodings.front();
 }
 
+#ifdef __APPLE__
+namespace {
+// How much of the text decodes, in one encoding, to characters of the script that encoding is for (-1: invalid).
+double ScriptShare(std::string_view s, CFStringEncoding enc, bool (*in_script)(UniChar)) {
+	CFStringRef str = CFStringCreateWithBytes(nullptr, (const UInt8*)s.data(), s.size(), enc, false);
+	if (!str) return -1;
+	CFIndex n = CFStringGetLength(str), hits = 0, letters = 0;
+	for (CFIndex i = 0; i < n; ++i) {
+		UniChar c = CFStringGetCharacterAtIndex(str, i);
+		if (c < 0x80) continue;
+		++letters; if (in_script(c)) ++hits;
+	}
+	CFRelease(str);
+	return letters ? double(hits) / letters : 0;
+}
+double IsolatedHighBytes(std::string_view s) {
+	size_t high = 0, alone = 0;
+	for (size_t i = 0; i < s.size(); ++i) {
+		if ((unsigned char)s[i] < 0x80) continue;
+		++high;
+		if ((i == 0 || (unsigned char)s[i - 1] < 0x80) && (i + 1 == s.size() || (unsigned char)s[i + 1] < 0x80)) ++alone;
+	}
+	return high ? double(alone) / high : 0;
+}
+bool Kana(UniChar c) { return c >= 0x3040 && c <= 0x30FF; }
+bool JapaneseText(UniChar c) { return (c >= 0x3000 && c <= 0x30FF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xFF00 && c <= 0xFFEF); }
+bool Hangul(UniChar c) { return c >= 0xAC00 && c <= 0xD7AF; }
+bool Han(UniChar c) { return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF00 && c <= 0xFFEF); }
+bool Cyrillic(UniChar c) { return c >= 0x0400 && c <= 0x04FF; }
+bool Latin(UniChar c) { return c >= 0x00C0 && c <= 0x024F; }
+}
+
+// Most likely first, in the encodings the ICU detector's results were mapped to below.
+std::vector<std::string> ReaderUtil::DetectEncodings(std::string_view string) {
+	std::vector<std::string> encodings;
+	if (string.empty()) return encodings;
+	struct Candidate { const char* name; double share; };
+	std::vector<Candidate> found = {
+		{"ibm-943_P15A-2003", ScriptShare(string, kCFStringEncodingDOSJapanese, Kana) > 0.1 ? 2.0 : -1}, // kana: Japanese
+		// Scored in the EUC forms (both bytes >= 0xA1), which Shift-JIS and Western text rarely pass as.
+		{"windows-949-2000", ScriptShare(string, kCFStringEncodingEUC_KR, Hangul)},
+		{"windows-936-2000", ScriptShare(string, kCFStringEncodingEUC_CN, Han)},
+		{"ibm-943_P15A-2003", ScriptShare(string, kCFStringEncodingDOSJapanese, JapaneseText)},
+		{"ibm-5347_P100-1998", ScriptShare(string, kCFStringEncodingWindowsCyrillic, Cyrillic)},
+		// Accented letters between plain ones (Western) rather than runs of high bytes (CJK, Cyrillic).
+		{"ibm-5348_P100-1997", IsolatedHighBytes(string) > 0.6 ? 3.0 : ScriptShare(string, kCFStringEncodingWindowsLatin1, Latin)},
+	};
+	std::stable_sort(found.begin(), found.end(), [](auto& a, auto& b) { return a.share > b.share; });
+	for (auto& c : found) {
+		if (c.share > 0.5 && std::find(encodings.begin(), encodings.end(), c.name) == encodings.end()) encodings.emplace_back(c.name);
+	}
+	if (encodings.empty()) encodings.emplace_back("ibm-5348_P100-1997"); // plain ASCII, or nothing fit: Western
+	return encodings;
+}
+#else
 std::vector<std::string> ReaderUtil::DetectEncodings(std::string_view string) {
 	std::vector<std::string> encodings;
 #if LCF_SUPPORT_ICU
@@ -205,6 +266,7 @@ std::vector<std::string> ReaderUtil::DetectEncodings(std::string_view string) {
 
 	return encodings;
 }
+#endif // __APPLE__
 
 std::string ReaderUtil::GetEncoding(std::string_view ini_file) {
 #if LCF_SUPPORT_INI
@@ -305,7 +367,22 @@ std::string ReaderUtil::Normalize(std::string_view str) {
 		return {};
 	}
 
-#if LCF_SUPPORT_ICU
+#ifdef __APPLE__
+	CFStringRef in = CFStringCreateWithBytes(nullptr, (const UInt8*)str.data(), str.size(), kCFStringEncodingUTF8, false);
+	if (!in) {
+		Log::Error("Normalize: \"%s\" isn't UTF-8", std::string(str).c_str());
+		return std::string(str);
+	}
+	CFMutableStringRef m = CFStringCreateMutableCopy(nullptr, 0, in); CFRelease(in);
+	CFStringLowercase(m, nullptr);
+	CFStringNormalize(m, kCFStringNormalizationFormKC);
+	CFIndex used = 0, n = CFStringGetLength(m);
+	CFStringGetBytes(m, CFRangeMake(0, n), kCFStringEncodingUTF8, 0, false, nullptr, 0, &used);
+	std::string out(used, '\0');
+	CFStringGetBytes(m, CFRangeMake(0, n), kCFStringEncodingUTF8, 0, false, (UInt8*)out.data(), used, &used);
+	CFRelease(m);
+	return out;
+#elif LCF_SUPPORT_ICU
 	UErrorCode err = U_ZERO_ERROR;
 
 	auto log_warning = [err, &str](const char* func_name) {
